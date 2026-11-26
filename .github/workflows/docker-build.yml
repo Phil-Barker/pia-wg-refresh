@@ -38,11 +38,14 @@ jobs:
         id: versioning
         run: |
           ref="${GITHUB_REF#refs/tags/}"
+          # GHCR repository names must be lowercase
+          image_name="$(echo "${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')"
           echo "version=$ref" >> "$GITHUB_OUTPUT"
+          echo "image_name=$image_name" >> "$GITHUB_OUTPUT"
           if [[ "$ref" == v* ]]; then
-            echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$ref,${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> "$GITHUB_OUTPUT"
+            echo "tags=${{ env.REGISTRY }}/${image_name}:$ref,${{ env.REGISTRY }}/${image_name}:latest" >> "$GITHUB_OUTPUT"
           else
-            echo "tags=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$ref" >> "$GITHUB_OUTPUT"
+            echo "tags=${{ env.REGISTRY }}/${image_name}:$ref" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build and push
@@ -63,7 +66,7 @@ jobs:
           name: pia-wg-refresh ${{ github.ref_name }}
           body: |
             Docker image pushed as:
-              - `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}`
-              - `${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest`
+              - `${{ env.REGISTRY }}/${{ steps.versioning.outputs.image_name }}:${{ github.ref_name }}`
+              - `${{ env.REGISTRY }}/${{ steps.versioning.outputs.image_name }}:latest`
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
