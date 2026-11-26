@@ -8,6 +8,14 @@ DOCKER_LOG="$LOG_DIR/docker.log"
 : "${PIA_WG_CONFIG_URL:=}"
 : "${PIA_WG_CONFIG_SHA256:=}"
 : "${SELF_TEST:=0}"
+: "${CONTAINER_RECREATE:=false}"
+: "${UNRAID_TEMPLATE_PATH:=}"
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
+# shellcheck source=lib/server-names.sh
+. "$SCRIPT_DIR/lib/server-names.sh"
+# shellcheck source=lib/docker-recreate.sh
+. "$SCRIPT_DIR/lib/docker-recreate.sh"
 
 # ANSI color codes
 COLOR_RESET="\033[0m"
@@ -373,10 +381,119 @@ do_docker_restart() {
   fi
 }
 
-# Recreate or restart Gluetun container and wait for it to come up
-# Uses docker compose up -d if DOCKER_COMPOSE_HOST_DIR is set (picks up env changes),
-# otherwise falls back to docker restart (doesn't update env vars).
-# Project name is auto-detected from container labels.
+# Persist SERVER_NAMES into an optional Unraid DockerMan template so a later
+# Unraid UI "Apply" does not restore a stale hostname.
+sync_unraid_template_server_names() {
+  new_server="$1"
+  if [ -z "${UNRAID_TEMPLATE_PATH:-}" ]; then
+    return 0
+  fi
+  if update_unraid_template_server_names "$UNRAID_TEMPLATE_PATH" "$new_server"; then
+    log info "Updated SERVER_NAMES=$new_server in Unraid template $UNRAID_TEMPLATE_PATH"
+  else
+    log warn "Failed to update Unraid template at $UNRAID_TEMPLATE_PATH"
+  fi
+}
+
+# Recreate Gluetun (and network-namespace dependents) from docker inspect,
+# applying SERVER_NAMES from wg0.conf. Used when Compose is not available
+# (e.g. native Unraid Docker templates).
+recreate_gluetun_via_inspect() {
+  new_server="$1"
+  tmpdir=$(mktemp -d)
+  recreate_rc=1
+
+  if ! docker inspect "$GLUETUN_CONTAINER" > "$tmpdir/gluetun.json" 2>"$tmpdir/inspect.err"; then
+    log error "Failed to inspect container $GLUETUN_CONTAINER"
+    log debug "inspect error: $(cat "$tmpdir/inspect.err")"
+    rm -rf "$tmpdir"
+    return 1
+  fi
+
+  if [ -n "$new_server" ]; then
+    sync_unraid_template_server_names "$new_server"
+  fi
+
+  # Snapshot dependents before Gluetun is removed
+  dependent_names=$(get_dependent_container_names "$GLUETUN_CONTAINER" | tr '\n' ' ')
+  if [ -n "$dependent_names" ]; then
+    log info "Found dependent containers: $dependent_names"
+    i=0
+    for dep in $dependent_names; do
+      i=$((i + 1))
+      if ! docker inspect "$dep" > "$tmpdir/dep-$i.json" 2>/dev/null; then
+        log warn "Failed to inspect dependent container $dep — skipping"
+        continue
+      fi
+      printf '%s\n' "$dep" >> "$tmpdir/deps.list"
+      printf '%s\n' "$tmpdir/dep-$i.json" >> "$tmpdir/deps.files"
+    done
+  fi
+
+  # Stop dependents first so they are not left attached to a removed namespace
+  if [ -f "$tmpdir/deps.list" ]; then
+    while IFS= read -r dep; do
+      [ -z "$dep" ] && continue
+      log debug "Stopping dependent container: $dep"
+      docker_output=$(docker stop "$dep" 2>&1) || true
+      echo "$docker_output" >> "$DOCKER_LOG"
+      docker_output=$(docker rm "$dep" 2>&1) || true
+      echo "$docker_output" >> "$DOCKER_LOG"
+    done < "$tmpdir/deps.list"
+  fi
+
+  log info "Recreating container $GLUETUN_CONTAINER (inspect mode)..."
+  log debug "Stopping container: $GLUETUN_CONTAINER"
+  docker_output=$(docker stop "$GLUETUN_CONTAINER" 2>&1) || true
+  echo "$docker_output" >> "$DOCKER_LOG"
+
+  log debug "Removing container: $GLUETUN_CONTAINER"
+  docker_output=$(docker rm "$GLUETUN_CONTAINER" 2>&1) || true
+  echo "$docker_output" >> "$DOCKER_LOG"
+
+  if ! recreate_container_from_inspect_file "$tmpdir/gluetun.json" "$new_server" ""; then
+    log error "Failed to recreate $GLUETUN_CONTAINER from inspect data"
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  log info "Gluetun container recreated successfully"
+  if [ -n "$new_server" ]; then
+    log info "Applied SERVER_NAMES=$new_server"
+  fi
+
+  # Recreate dependents attached to the new Gluetun by container name
+  if [ -f "$tmpdir/deps.files" ]; then
+    log info "Recreating dependent containers..."
+    while IFS= read -r dep_file; do
+      [ -z "$dep_file" ] && continue
+      dep_name=$(jq -r '.[0].Name | ltrimstr("/")' "$dep_file")
+      if ! recreate_container_from_inspect_file "$dep_file" "" "container:$GLUETUN_CONTAINER"; then
+        log error "Failed to recreate dependent container $dep_name"
+      else
+        log info "Dependent container $dep_name recreated successfully"
+      fi
+    done < "$tmpdir/deps.files"
+  fi
+
+  log info "Container recreation completed successfully"
+  recreate_rc=0
+  rm -rf "$tmpdir"
+  return "$recreate_rc"
+}
+
+compose_file_present() {
+  dir="$1"
+  [ -f "$dir/docker-compose.yml" ] \
+    || [ -f "$dir/docker-compose.yaml" ] \
+    || [ -f "$dir/compose.yml" ] \
+    || [ -f "$dir/compose.yaml" ]
+}
+
+# Recreate or restart Gluetun container and wait for it to come up.
+# Priority:
+# 1) DOCKER_COMPOSE_HOST_DIR set -> compose recreate (updates env from .env)
+# 2) CONTAINER_RECREATE=true -> inspect-based recreate (native Docker / Unraid)
+# 3) otherwise docker restart (does not update env vars)
 # Sets pending_recovery=1 to force short interval checks until fully recovered.
 restart_gluetun() {
   # Reset confirmation flags so recovery is logged properly
@@ -384,13 +501,15 @@ restart_gluetun() {
   pf_confirmed=0
   pending_recovery=1
 
+  new_server=$(get_current_server_name)
+
   if [ -n "${DOCKER_COMPOSE_HOST_DIR:-}" ]; then
     # Sync SERVER_NAMES in .env from current wg0.conf before recreating the container.
     # Without this, gluetun starts with a stale or empty SERVER_NAMES and exits with
     # code 2 when VPN_PORT_FORWARDING=on and VPN_PORT_FORWARDING_PROVIDER is set.
-    new_server=$(get_current_server_name)
     if [ -n "$new_server" ]; then
       update_env_server_names "$new_server"
+      sync_unraid_template_server_names "$new_server"
     fi
 
     # Auto-detect project name from container labels (if container exists)
@@ -483,7 +602,7 @@ restart_gluetun() {
 
       # If we can't detect project, try using compose without project name
       # This happens on fresh installs where gluetun hasn't started yet
-      if [ -f "$DOCKER_COMPOSE_HOST_DIR/docker-compose.yml" ]; then
+      if compose_file_present "$DOCKER_COMPOSE_HOST_DIR"; then
         if ! docker_output=$(timeout "$COMPOSE_UP_TIMEOUT" docker compose --project-directory "$DOCKER_COMPOSE_HOST_DIR" up -d "$GLUETUN_CONTAINER" 2>&1); then
           compose_exit_code=$?
           echo "$docker_output" >> "$DOCKER_LOG"
@@ -500,11 +619,22 @@ restart_gluetun() {
           log info "Container started successfully"
         fi
       else
-        log error "Cannot find docker-compose.yml at $DOCKER_COMPOSE_HOST_DIR"
+        log error "Cannot find compose file at $DOCKER_COMPOSE_HOST_DIR (expected compose.yaml/yml or docker-compose.yaml/yml)"
         return 1
       fi
     fi
+  elif [ "${CONTAINER_RECREATE:-false}" = "true" ]; then
+    if ! recreate_gluetun_via_inspect "$new_server"; then
+      return 1
+    fi
   else
+    if [ "$PIA_PORT_FORWARDING" = "true" ] && [ -n "$new_server" ]; then
+      container_server=$(get_container_server_names)
+      if [ -n "$container_server" ] && [ "$container_server" != "$new_server" ]; then
+        log warn "SERVER_NAMES mismatch (container=$container_server, config=$new_server)"
+        log warn "Set CONTAINER_RECREATE=true (native Docker/Unraid) or DOCKER_COMPOSE_HOST_DIR (Compose) to sync automatically"
+      fi
+    fi
     log info "Restarting container $GLUETUN_CONTAINER..."
     do_docker_restart
   fi
@@ -676,7 +806,14 @@ if [ "$PIA_PORT_FORWARDING" = "true" ]; then
   log info "Port forwarding monitoring enabled"
   if [ -n "${DOCKER_COMPOSE_HOST_DIR:-}" ]; then
     log info "Compose integration enabled (host_dir=$DOCKER_COMPOSE_HOST_DIR, env=$DOCKER_COMPOSE_ENV_FILE)"
+  elif [ "${CONTAINER_RECREATE:-false}" = "true" ]; then
+    log info "Container recreate enabled (inspect mode) for SERVER_NAMES sync"
+  else
+    log warn "Port forwarding enabled without DOCKER_COMPOSE_HOST_DIR or CONTAINER_RECREATE — SERVER_NAMES must be updated manually when the PIA server changes"
   fi
+fi
+if [ -n "${UNRAID_TEMPLATE_PATH:-}" ]; then
+  log info "Unraid template sync enabled ($UNRAID_TEMPLATE_PATH)"
 fi
 if [ -n "${ON_FAILURE_SCRIPT:-}" ] || [ -n "${ON_RECOVERY_SCRIPT:-}" ] || [ -n "${ON_PORT_CHANGE_SCRIPT:-}" ]; then
   log info "Hooks enabled (failure=${ON_FAILURE_SCRIPT:-none}, recovery=${ON_RECOVERY_SCRIPT:-none}, port_change=${ON_PORT_CHANGE_SCRIPT:-none})"

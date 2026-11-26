@@ -9,6 +9,13 @@ services:
       - PIA_REGION=aus_melbourne
       # Required: target container name for connectivity checks and restarts.
       - GLUETUN_CONTAINER=gluetun
+      # Optional: automatic SERVER_NAMES sync for port forwarding.
+      # Prefer DOCKER_COMPOSE_HOST_DIR when Gluetun is in this Compose project.
+      # Use CONTAINER_RECREATE=true instead when Gluetun is a native Docker/Unraid template.
+      # - PIA_PORT_FORWARDING=true
+      # - DOCKER_COMPOSE_HOST_DIR=/absolute/path/to/this/compose/directory
+      # - CONTAINER_RECREATE=true
+      # - UNRAID_TEMPLATE_PATH=/unraid-templates/my-GluetunVPN.xml
       # Optional: override defaults.
       # - CHECK_URL=https://www.google.com/generate_204
       # - CHECK_INTERVAL_SECONDS=60

@@ -550,7 +550,7 @@ grep -i "port\|forward" pia-wg-refresh/logs/refresh.log
 
 ---
 
-### 2.6 DOCKER_COMPOSE_HOST_DIR Not Set
+### 2.6 DOCKER_COMPOSE_HOST_DIR Not Set (and CONTAINER_RECREATE off)
 
 | ID | Status | Description |
 |----|--------|-------------|
@@ -559,9 +559,10 @@ grep -i "port\|forward" pia-wg-refresh/logs/refresh.log
 **Preconditions:**
 - `PIA_PORT_FORWARDING=true`
 - `DOCKER_COMPOSE_HOST_DIR` not set
+- `CONTAINER_RECREATE` not `true`
 
 **Steps:**
-1. Enable port forwarding without `DOCKER_COMPOSE_HOST_DIR`
+1. Enable port forwarding without Compose or inspect recreate
 2. Generate new config
 3. Check logs
 
@@ -569,8 +570,8 @@ grep -i "port\|forward" pia-wg-refresh/logs/refresh.log
 - [ ] Config generated successfully
 - [ ] Server name logged for manual reference
 - [ ] Server name included in `wg0.conf` header comment
-- [ ] Warning logged about manual `SERVER_NAMES` update needed
-- [ ] No attempt to update `.env` or recreate container
+- [ ] Warning logged about manual `SERVER_NAMES` / `CONTAINER_RECREATE` needed
+- [ ] No attempt to update `.env` or recreate container via inspect mode
 
 **Verification:**
 ```bash
@@ -578,16 +579,55 @@ grep -i "port\|forward" pia-wg-refresh/logs/refresh.log
 head -10 gluetun/config/wireguard/wg0.conf
 
 # Check for manual update warning
-grep -i "manual\|SERVER_NAMES" pia-wg-refresh/logs/refresh.log
+grep -i "manual\|SERVER_NAMES\|CONTAINER_RECREATE" pia-wg-refresh/logs/refresh.log
 ```
 
 ---
 
-### 2.7 Docker Compose Project Detection
+### 2.7 Container Recreate without Compose (Unraid / native Docker)
 
 | ID | Status | Description |
 |----|--------|-------------|
-| 2.7 | ⬜ | **Auto-detect compose project name** |
+| 2.7 | ⬜ | **Inspect-based SERVER_NAMES sync with CONTAINER_RECREATE** |
+
+**Preconditions:**
+- `PIA_PORT_FORWARDING=true`
+- `CONTAINER_RECREATE=true`
+- `DOCKER_COMPOSE_HOST_DIR` unset
+- Gluetun managed outside Compose (e.g. Unraid Docker template)
+- Shared WireGuard directory mount (no single-file bind over `wg0.conf`)
+
+**Steps:**
+1. Start with mismatched `SERVER_NAMES` in the Gluetun container vs `ServerCommonName` in `wg0.conf`
+2. Wait for port-forwarding failure threshold (or trigger connectivity recovery that regenerates config)
+3. Observe recreate logs
+
+**Expected Results:**
+- [ ] Mismatch detected between config server and container `SERVER_NAMES`
+- [ ] Gluetun recreated via inspect mode (not `docker restart`)
+- [ ] New container env has updated `SERVER_NAMES`
+- [ ] Dependent `network_mode: container:<gluetun>` containers are recreated
+- [ ] Tunnel and port forwarding recover without manual template edits
+- [ ] Optional: when `UNRAID_TEMPLATE_PATH` is set, template `SERVER_NAMES` Variable is updated
+
+**Verification:**
+```bash
+docker exec GluetunVPN printenv SERVER_NAMES
+grep -i "inspect mode\|Applied SERVER_NAMES\|Unraid template" pia-wg-refresh/logs/refresh.log
+```
+
+**Unit tests:**
+```bash
+make test-unit
+```
+
+---
+
+### 2.8 Docker Compose Project Detection
+
+| ID | Status | Description |
+|----|--------|-------------|
+| 2.8 | ⬜ | **Auto-detect compose project name** |
 
 **Preconditions:**
 - Gluetun started via `docker compose`

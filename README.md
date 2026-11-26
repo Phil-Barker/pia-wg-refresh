@@ -43,6 +43,8 @@ Optional:
 - `PIA_PORT_FORWARDING` (default: `false`) - enable port forwarding monitoring and server filtering
 - `DOCKER_COMPOSE_HOST_DIR` (optional) - absolute host path to compose directory for automatic `SERVER_NAMES` updates
 - `DOCKER_COMPOSE_ENV_FILE` (default: `.env`) - env file name to update with `SERVER_NAMES`
+- `CONTAINER_RECREATE` (default: `false`) - recreate Gluetun from `docker inspect` to apply updated `SERVER_NAMES` when Compose is not used (native Docker / Unraid templates)
+- `UNRAID_TEMPLATE_PATH` (optional) - path to an Unraid DockerMan template XML to keep `SERVER_NAMES` in sync with runtime recreates
 - `ON_FAILURE_SCRIPT` (optional) - script to run when failure threshold is reached
 - `ON_RECOVERY_SCRIPT` (optional) - script to run when tunnel recovers
 - `ON_PORT_CHANGE_SCRIPT` (optional) - script to run when the forwarded port changes
@@ -56,7 +58,14 @@ Optional:
 
 When using Gluetun's port forwarding feature with `VPN_SERVICE_PROVIDER=custom`, Gluetun requires `SERVER_NAMES` to match the connected PIA server. See [Gluetun issue #3070](https://github.com/qdm12/gluetun/issues/3070) for details.
 
-### Automatic port forwarding management
+`SERVER_NAMES` is an environment variable. Docker cannot change it with a normal restart — Gluetun must be recreated. pia-wg-refresh supports two automatic recreate modes:
+
+1. **Compose** — set `DOCKER_COMPOSE_HOST_DIR` (preferred when Gluetun is managed by Compose)
+2. **Inspect recreate** — set `CONTAINER_RECREATE=true` (native Docker / Unraid templates)
+
+If both are set, Compose takes precedence.
+
+### Automatic port forwarding management (Compose)
 
 Set `PIA_PORT_FORWARDING=true` and `DOCKER_COMPOSE_HOST_DIR` to enable fully automatic management:
 
@@ -74,9 +83,68 @@ PIA_REGION=us_chicago
 SERVER_NAMES=chicago412
 ```
 
+Mount the compose project directory into pia-wg-refresh at the **same absolute path** as on the host (required so relative volume paths resolve correctly).
+
+### Automatic port forwarding management (native Docker / Unraid)
+
+If Gluetun is created from an Unraid Docker template (or plain `docker run`) rather than Compose, set:
+
+```text
+PIA_PORT_FORWARDING=true
+CONTAINER_RECREATE=true
+GLUETUN_CONTAINER=GluetunVPN
+```
+
+When a refreshed config selects a different PIA server, pia-wg-refresh will:
+
+1. Read `ServerCommonName` from `wg0.conf`
+2. Inspect the current Gluetun container
+3. Stop dependents using `network_mode: container:GluetunVPN`
+4. Recreate Gluetun with updated `SERVER_NAMES`, preserving mounts, devices, caps, labels, restart policy, etc.
+5. Recreate dependents attached to the new Gluetun network namespace
+6. Verify VPN connectivity and port forwarding
+
+Optional Unraid template sync — mount the saved DockerMan template and set `UNRAID_TEMPLATE_PATH` so a later Unraid UI **Apply** does not restore a stale hostname:
+
+```text
+UNRAID_TEMPLATE_PATH=/unraid-templates/my-GluetunVPN.xml
+```
+
+Example volume:
+
+```text
+/boot/config/plugins/dockerMan/templates-user/my-GluetunVPN.xml
+  -> /unraid-templates/my-GluetunVPN.xml
+```
+
+Without `UNRAID_TEMPLATE_PATH`, runtime recreates still work, but editing/applying the Unraid template later can reintroduce an outdated `SERVER_NAMES`.
+
+#### WireGuard volume mounts (important)
+
+Mount Gluetun's WireGuard **directory**, not a single host file over `/gluetun/wireguard/wg0.conf`. A file bind masks configs written by pia-wg-refresh through the shared directory and leaves Gluetun on a stale endpoint.
+
+Correct:
+
+```text
+/mnt/cache/appdata/gluetun -> /gluetun
+/mnt/cache/appdata/gluetun/wireguard -> /config   # pia-wg-refresh
+```
+
+Incorrect:
+
+```text
+/mnt/cache/appdata/gluetun/conf/PIA-netherlands.conf -> /gluetun/wireguard/wg0.conf
+```
+
+#### Unraid Compose Manager note
+
+Hosting only `pia-wg-refresh` in Compose Manager does **not** enable Compose-based `SERVER_NAMES` sync for a separately templated Gluetun container. For that layout use `CONTAINER_RECREATE=true`.
+
+Compose-based sync works when **Gluetun itself** is in the same Compose project (or another project whose directory is mounted via `DOCKER_COMPOSE_HOST_DIR`), Gluetun has Compose labels, and the project directory is mounted at the same absolute path inside pia-wg-refresh.
+
 ### Manual port forwarding
 
-If `DOCKER_COMPOSE_HOST_DIR` is not set, the container will:
+If neither `DOCKER_COMPOSE_HOST_DIR` nor `CONTAINER_RECREATE=true` is set, the container will:
 - Log the server name on each config generation
 - Include the server name in the `wg0.conf` header for reference
 - Warn when `SERVER_NAMES` needs to be updated manually
@@ -305,8 +373,9 @@ This container requires the Docker socket and can restart other containers. It i
 
 ## Development
 
-Run `make test` to build the image and verify both the bundled and download paths without requiring Gluetun.
-Run `make test-bundled` or `make test-download` to exercise a single path.
+Run `make test-unit` for shell unit tests (no Docker required).
+Run `make test` to run unit tests, then build the image and verify both the bundled and download paths without requiring Gluetun.
+Run `make test-bundled` or `make test-download` to exercise a single image path.
 
 ## Build args
 

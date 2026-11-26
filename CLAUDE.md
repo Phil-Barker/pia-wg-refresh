@@ -200,8 +200,10 @@ pia-wg-refresh:
 
 ### Port Forwarding (optional)
 - `PIA_PORT_FORWARDING` (default: `false`) - Enable port forwarding monitoring
-- `DOCKER_COMPOSE_HOST_DIR` - **Absolute host path** to compose directory (required for auto SERVER_NAMES sync)
+- `DOCKER_COMPOSE_HOST_DIR` - **Absolute host path** to compose directory for Compose-based SERVER_NAMES sync
 - `DOCKER_COMPOSE_ENV_FILE` (default: `.env`) - Env file name to update
+- `CONTAINER_RECREATE` (default: `false`) - Inspect-based Gluetun recreate for native Docker / Unraid when Compose is not used
+- `UNRAID_TEMPLATE_PATH` (optional) - Unraid DockerMan template XML path to persist SERVER_NAMES
 
 ### Hooks (optional)
 - `ON_FAILURE_SCRIPT` - Shell command/script to run when failures occur (receives `FAILURE_TYPE` env var)
@@ -322,6 +324,22 @@ pia-wg-refresh:
   volumes:
     - /absolute/path/to/test/directory:/absolute/path/to/test/directory
 ```
+
+## Recent Changes (unreleased — container recreate)
+
+### Added
+
+- **Native Docker / Unraid SERVER_NAMES sync**: Opt-in `CONTAINER_RECREATE=true` recreates Gluetun from `docker inspect` with an updated `SERVER_NAMES` env var when Compose is not available. Preserves mounts, devices, caps, labels, restart policy, and recreates `network_mode: container:<gluetun>` dependents by name.
+- **Optional Unraid template sync**: `UNRAID_TEMPLATE_PATH` updates the DockerMan XML `SERVER_NAMES` Variable so a later Unraid UI Apply does not restore a stale hostname.
+- **Compose file discovery**: fallback compose start accepts `compose.yaml` / `compose.yml` as well as `docker-compose.yml`.
+- **Unit tests**: `make test-unit` covers env merge, Unraid XML rewrite, and create-arg generation (`scripts/test-server-names.sh`, `scripts/test-docker-recreate-args.sh`).
+- **Dependency**: `jq` added to the image for inspect JSON handling.
+
+### Key locations
+
+- `lib/server-names.sh` — pure helpers for env merge + Unraid template update
+- `lib/docker-recreate.sh` — inspect → `docker create` argument builder + dependent name discovery
+- `refresh-loop.sh` `restart_gluetun()` — Compose → inspect recreate → restart priority
 
 ## Recent Changes (v0.8.3)
 
