@@ -398,10 +398,16 @@ sync_unraid_template_server_names() {
 # Recreate Gluetun (and network-namespace dependents) from docker inspect,
 # applying SERVER_NAMES from wg0.conf. Used when Compose is not available
 # (e.g. native Unraid Docker templates).
+#
+# Dependents are renamed aside (not deleted) until their replacements start.
+# A failed docker create can therefore restore the originals by name.
+ASIDE_SUFFIX=".pia-wg-old"
+
 recreate_gluetun_via_inspect() {
   new_server="$1"
   tmpdir=$(mktemp -d)
   recreate_rc=1
+  dep_failures=0
 
   if ! docker inspect "$GLUETUN_CONTAINER" > "$tmpdir/gluetun.json" 2>"$tmpdir/inspect.err"; then
     log error "Failed to inspect container $GLUETUN_CONTAINER"
@@ -430,15 +436,23 @@ recreate_gluetun_via_inspect() {
     done
   fi
 
-  # Stop dependents first so they are not left attached to a removed namespace
+  # Stop + rename aside (do not delete) so a failed recreate can be restored
   if [ -f "$tmpdir/deps.list" ]; then
     while IFS= read -r dep; do
       [ -z "$dep" ] && continue
+      aside_name="${dep}${ASIDE_SUFFIX}"
       log debug "Stopping dependent container: $dep"
       docker_output=$(docker stop "$dep" 2>&1) || true
       echo "$docker_output" >> "$DOCKER_LOG"
-      docker_output=$(docker rm "$dep" 2>&1) || true
+      # Clear a leftover aside from a previous interrupted run
+      if docker inspect "$aside_name" >/dev/null 2>&1; then
+        docker_output=$(docker rm -f "$aside_name" 2>&1) || true
+        echo "$docker_output" >> "$DOCKER_LOG"
+      fi
+      log debug "Renaming dependent aside: $dep -> $aside_name"
+      docker_output=$(docker rename "$dep" "$aside_name" 2>&1) || true
       echo "$docker_output" >> "$DOCKER_LOG"
+      printf '%s\n' "$aside_name" >> "$tmpdir/deps.aside"
     done < "$tmpdir/deps.list"
   fi
 
@@ -453,6 +467,8 @@ recreate_gluetun_via_inspect() {
 
   if ! recreate_container_from_inspect_file "$tmpdir/gluetun.json" "$new_server" ""; then
     log error "Failed to recreate $GLUETUN_CONTAINER from inspect data"
+    _restore_renamed_dependents "$tmpdir"
+    _preserve_failed_inspect_dump "$tmpdir"
     rm -rf "$tmpdir"
     return 1
   fi
@@ -469,16 +485,58 @@ recreate_gluetun_via_inspect() {
       dep_name=$(jq -r '.[0].Name | ltrimstr("/")' "$dep_file")
       if ! recreate_container_from_inspect_file "$dep_file" "" "container:$GLUETUN_CONTAINER"; then
         log error "Failed to recreate dependent container $dep_name"
+        dep_failures=$((dep_failures + 1))
       else
         log info "Dependent container $dep_name recreated successfully"
+        aside_name="${dep_name}${ASIDE_SUFFIX}"
+        if docker inspect "$aside_name" >/dev/null 2>&1; then
+          docker_output=$(docker rm -f "$aside_name" 2>&1) || true
+          echo "$docker_output" >> "$DOCKER_LOG"
+        fi
       fi
     done < "$tmpdir/deps.files"
+  fi
+
+  if [ "$dep_failures" -gt 0 ]; then
+    log error "Dependent recreation failed for $dep_failures container(s); restoring originals where possible"
+    _restore_renamed_dependents "$tmpdir"
+    _preserve_failed_inspect_dump "$tmpdir"
+    rm -rf "$tmpdir"
+    return 1
   fi
 
   log info "Container recreation completed successfully"
   recreate_rc=0
   rm -rf "$tmpdir"
   return "$recreate_rc"
+}
+
+# Put renamed-aside dependents back under their original names when recreate fails.
+_restore_renamed_dependents() {
+  tmpdir="$1"
+  [ -f "$tmpdir/deps.aside" ] || return 0
+  while IFS= read -r aside_name; do
+    [ -z "$aside_name" ] && continue
+    docker inspect "$aside_name" >/dev/null 2>&1 || continue
+    original="${aside_name%"$ASIDE_SUFFIX"}"
+    if docker inspect "$original" >/dev/null 2>&1; then
+      log warn "Cannot restore $aside_name; $original already exists"
+      continue
+    fi
+    log warn "Restoring dependent container name: $aside_name -> $original"
+    docker_output=$(docker rename "$aside_name" "$original" 2>&1) || true
+    echo "$docker_output" >> "$DOCKER_LOG"
+  done < "$tmpdir/deps.aside"
+}
+
+# Keep inspect JSON after a failed recreate so the create can be retried manually.
+_preserve_failed_inspect_dump() {
+  tmpdir="$1"
+  dump_dir="${LOG_DIR:-/logs}/recreate-failed-$(date -u +%Y%m%dT%H%M%SZ)"
+  if mkdir -p "$dump_dir" 2>/dev/null; then
+    cp -a "$tmpdir"/. "$dump_dir/" 2>/dev/null || true
+    log error "Preserved inspect data for retry at $dump_dir"
+  fi
 }
 
 compose_file_present() {

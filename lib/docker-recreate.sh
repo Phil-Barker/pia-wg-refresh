@@ -32,8 +32,10 @@ build_docker_create_args() {
       end
     ) as $network |
 
-    # Whether port publish is allowed
-    ($network | startswith("container:") or . == "host") as $skip_ports |
+    # container: shares the provider net/UTS namespace. Docker rejects hostname,
+    # DNS, extra hosts, and published ports with that mode (and host skips ports).
+    ($network | startswith("container:")) as $container_net |
+    ($container_net or $network == "host") as $skip_ports |
 
     [
       "--name", ($c.Name | ltrimstr("/")),
@@ -81,8 +83,13 @@ build_docker_create_args() {
         ("--device", .)
       ),
 
-      (($c.HostConfig.Dns // [])[] | ("--dns", .)),
-      (($c.HostConfig.ExtraHosts // [])[] | ("--add-host", .)),
+      (
+        if $container_net then empty
+        else
+          (($c.HostConfig.Dns // [])[] | ("--dns", .)),
+          (($c.HostConfig.ExtraHosts // [])[] | ("--add-host", .))
+        end
+      ),
       (($c.HostConfig.SecurityOpt // [])[] | ("--security-opt", .)),
 
       (
@@ -113,7 +120,11 @@ build_docker_create_args() {
       (if ($c.HostConfig.Runtime // "") != "" then ("--runtime", $c.HostConfig.Runtime) else empty end),
       (if ($c.Config.User // "") != "" then ("--user", $c.Config.User) else empty end),
       (if ($c.Config.WorkingDir // "") != "" then ("--workdir", $c.Config.WorkingDir) else empty end),
-      (if ($c.Config.Hostname // "") != "" and $network != "host" then ("--hostname", $c.Config.Hostname) else empty end),
+      (
+        if ($c.Config.Hostname // "") != "" and ($network != "host") and ($container_net | not) then
+          ("--hostname", $c.Config.Hostname)
+        else empty end
+      ),
       (if ($c.HostConfig.ShmSize // 0) > 0 then ("--shm-size", ($c.HostConfig.ShmSize | tostring)) else empty end),
       (if ($c.HostConfig.Memory // 0) > 0 then ("--memory", ($c.HostConfig.Memory | tostring)) else empty end),
       (if ($c.HostConfig.NanoCpus // 0) > 0 then ("--cpus", (($c.HostConfig.NanoCpus / 1000000000) | tostring)) else empty end),
@@ -214,8 +225,7 @@ recreate_container_from_inspect_file() {
   if ! create_output=$(docker create "$@" 2>&1); then
     echo "$create_output" >> "${DOCKER_LOG:-/dev/null}"
     if command -v log >/dev/null 2>&1; then
-      log error "docker create failed for $name"
-      log debug "docker create error: $create_output"
+      log error "docker create failed for $name: $create_output"
     else
       echo "docker create failed for $name: $create_output" >&2
     fi
@@ -226,8 +236,7 @@ recreate_container_from_inspect_file() {
   if ! start_output=$(docker start "$name" 2>&1); then
     echo "$start_output" >> "${DOCKER_LOG:-/dev/null}"
     if command -v log >/dev/null 2>&1; then
-      log error "docker start failed for $name"
-      log debug "docker start error: $start_output"
+      log error "docker start failed for $name: $start_output"
     else
       echo "docker start failed for $name: $start_output" >&2
     fi
