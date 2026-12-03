@@ -44,6 +44,7 @@ Optional:
 - `DOCKER_COMPOSE_HOST_DIR` (optional) - absolute host path to compose directory for automatic `SERVER_NAMES` updates
 - `DOCKER_COMPOSE_ENV_FILE` (default: `.env`) - env file name to update with `SERVER_NAMES`
 - `CONTAINER_RECREATE` (default: `false`) - recreate Gluetun from `docker inspect` to apply updated `SERVER_NAMES` when Compose is not used (native Docker / Unraid templates)
+- `RECREATE_DEPENDENTS` (default: `true`) - when using `CONTAINER_RECREATE`, also recreate `network_mode: container:<gluetun>` dependents. Set `false` if a helper like [Tetherd](https://github.com/Phil-Barker/tetherd) owns dependent rebuilds (pia-wg-refresh still stops them before recreating Gluetun)
 - `UNRAID_TEMPLATE_PATH` (optional) - path to an Unraid DockerMan template XML to keep `SERVER_NAMES` in sync with runtime recreates
 - `ON_FAILURE_SCRIPT` (optional) - script to run when failure threshold is reached
 - `ON_RECOVERY_SCRIPT` (optional) - script to run when tunnel recovers
@@ -101,8 +102,16 @@ When a refreshed config selects a different PIA server, pia-wg-refresh will:
 2. Inspect the current Gluetun container
 3. Stop dependents using `network_mode: container:GluetunVPN`
 4. Recreate Gluetun with updated `SERVER_NAMES`, preserving mounts, devices, caps, labels, restart policy, etc.
-5. Recreate dependents attached to the new Gluetun network namespace
+5. Recreate dependents attached to the new Gluetun network namespace (unless `RECREATE_DEPENDENTS=false`)
 6. Verify VPN connectivity and port forwarding
+
+If you already run **Tetherd** (or similar) to rebuild VPN children after a provider recreate, set:
+
+```text
+RECREATE_DEPENDENTS=false
+```
+
+pia-wg-refresh then only recreates GluetunVPN and leaves dependents stopped for the helper to rebuild from its snapshots. Default remains `true` for standalone Unraid installs.
 
 Optional Unraid template sync — mount the saved DockerMan template and set `UNRAID_TEMPLATE_PATH` so a later Unraid UI **Apply** does not restore a stale hostname:
 

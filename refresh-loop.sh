@@ -9,6 +9,7 @@ DOCKER_LOG="$LOG_DIR/docker.log"
 : "${PIA_WG_CONFIG_SHA256:=}"
 : "${SELF_TEST:=0}"
 : "${CONTAINER_RECREATE:=false}"
+: "${RECREATE_DEPENDENTS:=true}"
 : "${UNRAID_TEMPLATE_PATH:=}"
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
@@ -420,40 +421,55 @@ recreate_gluetun_via_inspect() {
     sync_unraid_template_server_names "$new_server"
   fi
 
-  # Snapshot dependents before Gluetun is removed
+  # Snapshot / stop dependents before Gluetun is removed. Full recreate of
+  # dependents can be delegated to a helper like Tetherd (RECREATE_DEPENDENTS=false).
   dependent_names=$(get_dependent_container_names "$GLUETUN_CONTAINER" | tr '\n' ' ')
+  recreate_dependents=true
+  case "${RECREATE_DEPENDENTS:-true}" in
+    false|FALSE|0|no|NO) recreate_dependents=false ;;
+  esac
+
   if [ -n "$dependent_names" ]; then
     log info "Found dependent containers: $dependent_names"
-    i=0
-    for dep in $dependent_names; do
-      i=$((i + 1))
-      if ! docker inspect "$dep" > "$tmpdir/dep-$i.json" 2>/dev/null; then
-        log warn "Failed to inspect dependent container $dep — skipping"
-        continue
-      fi
-      printf '%s\n' "$dep" >> "$tmpdir/deps.list"
-      printf '%s\n' "$tmpdir/dep-$i.json" >> "$tmpdir/deps.files"
-    done
-  fi
-
-  # Stop + rename aside (do not delete) so a failed recreate can be restored
-  if [ -f "$tmpdir/deps.list" ]; then
-    while IFS= read -r dep; do
-      [ -z "$dep" ] && continue
-      aside_name="${dep}${ASIDE_SUFFIX}"
-      log debug "Stopping dependent container: $dep"
-      docker_output=$(docker stop "$dep" 2>&1) || true
-      echo "$docker_output" >> "$DOCKER_LOG"
-      # Clear a leftover aside from a previous interrupted run
-      if docker inspect "$aside_name" >/dev/null 2>&1; then
-        docker_output=$(docker rm -f "$aside_name" 2>&1) || true
+    if [ "$recreate_dependents" = "false" ]; then
+      log info "RECREATE_DEPENDENTS=false — stopping dependents only; leaving rebuild to an external helper"
+      for dep in $dependent_names; do
+        log debug "Stopping dependent container: $dep"
+        docker_output=$(docker stop "$dep" 2>&1) || true
         echo "$docker_output" >> "$DOCKER_LOG"
+      done
+    else
+      i=0
+      for dep in $dependent_names; do
+        i=$((i + 1))
+        if ! docker inspect "$dep" > "$tmpdir/dep-$i.json" 2>/dev/null; then
+          log warn "Failed to inspect dependent container $dep — skipping"
+          continue
+        fi
+        printf '%s\n' "$dep" >> "$tmpdir/deps.list"
+        printf '%s\n' "$tmpdir/dep-$i.json" >> "$tmpdir/deps.files"
+      done
+
+      # Stop + rename aside (do not delete) so a failed recreate can be restored
+      if [ -f "$tmpdir/deps.list" ]; then
+        while IFS= read -r dep; do
+          [ -z "$dep" ] && continue
+          aside_name="${dep}${ASIDE_SUFFIX}"
+          log debug "Stopping dependent container: $dep"
+          docker_output=$(docker stop "$dep" 2>&1) || true
+          echo "$docker_output" >> "$DOCKER_LOG"
+          # Clear a leftover aside from a previous interrupted run
+          if docker inspect "$aside_name" >/dev/null 2>&1; then
+            docker_output=$(docker rm -f "$aside_name" 2>&1) || true
+            echo "$docker_output" >> "$DOCKER_LOG"
+          fi
+          log debug "Renaming dependent aside: $dep -> $aside_name"
+          docker_output=$(docker rename "$dep" "$aside_name" 2>&1) || true
+          echo "$docker_output" >> "$DOCKER_LOG"
+          printf '%s\n' "$aside_name" >> "$tmpdir/deps.aside"
+        done < "$tmpdir/deps.list"
       fi
-      log debug "Renaming dependent aside: $dep -> $aside_name"
-      docker_output=$(docker rename "$dep" "$aside_name" 2>&1) || true
-      echo "$docker_output" >> "$DOCKER_LOG"
-      printf '%s\n' "$aside_name" >> "$tmpdir/deps.aside"
-    done < "$tmpdir/deps.list"
+    fi
   fi
 
   log info "Recreating container $GLUETUN_CONTAINER (inspect mode)..."
@@ -467,8 +483,10 @@ recreate_gluetun_via_inspect() {
 
   if ! recreate_container_from_inspect_file "$tmpdir/gluetun.json" "$new_server" ""; then
     log error "Failed to recreate $GLUETUN_CONTAINER from inspect data"
-    _restore_renamed_dependents "$tmpdir"
-    _preserve_failed_inspect_dump "$tmpdir"
+    if [ "$recreate_dependents" = "true" ]; then
+      _restore_renamed_dependents "$tmpdir"
+      _preserve_failed_inspect_dump "$tmpdir"
+    fi
     rm -rf "$tmpdir"
     return 1
   fi
@@ -478,7 +496,7 @@ recreate_gluetun_via_inspect() {
   fi
 
   # Recreate dependents attached to the new Gluetun by container name
-  if [ -f "$tmpdir/deps.files" ]; then
+  if [ "$recreate_dependents" = "true" ] && [ -f "$tmpdir/deps.files" ]; then
     log info "Recreating dependent containers..."
     while IFS= read -r dep_file; do
       [ -z "$dep_file" ] && continue
@@ -505,7 +523,11 @@ recreate_gluetun_via_inspect() {
     return 1
   fi
 
-  log info "Container recreation completed successfully"
+  if [ "$recreate_dependents" = "false" ] && [ -n "$dependent_names" ]; then
+    log info "Gluetun recreated; dependents left for an external helper to rebuild: $dependent_names"
+  else
+    log info "Container recreation completed successfully"
+  fi
   recreate_rc=0
   rm -rf "$tmpdir"
   return "$recreate_rc"
