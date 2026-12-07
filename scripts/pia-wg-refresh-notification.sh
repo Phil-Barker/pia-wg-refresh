@@ -33,7 +33,17 @@ case "$EVENT_TYPE" in
     recover)
         PRIORITY=0  # Normal priority
         EVENT="Connection Recovered"
-        DESCRIPTION="PIA WireGuard connection has been restored"
+        DESCRIPTION="PIA WireGuard restored (server: ${PIA_SERVER_NAME:-unknown}, port: ${PIA_FORWARDED_PORT:-none})"
+        case "${TEMPLATE_SYNCED:-}" in
+            skipped)
+                DESCRIPTION="$DESCRIPTION — Unraid template NOT updated; set SERVER_NAMES=${PIA_SERVER_NAME:-?} on GluetunVPN before next UI Apply/update, or mount UNRAID_TEMPLATE_PATH"
+                PRIORITY=1
+                ;;
+            no)
+                DESCRIPTION="$DESCRIPTION — failed to update Unraid template; set SERVER_NAMES=${PIA_SERVER_NAME:-?} on GluetunVPN manually before next UI Apply/update"
+                PRIORITY=1
+                ;;
+        esac
         ;;
     ports)
         PRIORITY=-1  # Low priority

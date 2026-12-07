@@ -113,20 +113,22 @@ RECREATE_DEPENDENTS=false
 
 pia-wg-refresh then only recreates GluetunVPN and leaves dependents stopped for the helper to rebuild from its snapshots. Default remains `true` for standalone Unraid installs.
 
-Optional Unraid template sync — mount the saved DockerMan template and set `UNRAID_TEMPLATE_PATH` so a later Unraid UI **Apply** does not restore a stale hostname:
+#### Keep Unraid's template SERVER_NAMES in sync (recommended)
 
-```text
-UNRAID_TEMPLATE_PATH=/unraid-templates/my-GluetunVPN.xml
+Gluetun on Unraid does **not** read a `.env` file for `SERVER_NAMES`. The value lives in the DockerMan template XML, and every UI **Apply** / image update recreates the container from that XML. Runtime sync alone is not enough — the next update puts the stale template value back.
+
+Mount the template **read-write** and point `UNRAID_TEMPLATE_PATH` at it (this *is* the file you can own and keep current):
+
+```yaml
+environment:
+  - UNRAID_TEMPLATE_PATH=/unraid-templates/my-GluetunVPN.xml
+volumes:
+  - /boot/config/plugins/dockerMan/templates-user/my-GluetunVPN.xml:/unraid-templates/my-GluetunVPN.xml
 ```
 
-Example volume:
+Find the exact filename with `ls /boot/config/plugins/dockerMan/templates-user/ | grep -i gluetun`.
 
-```text
-/boot/config/plugins/dockerMan/templates-user/my-GluetunVPN.xml
-  -> /unraid-templates/my-GluetunVPN.xml
-```
-
-Without `UNRAID_TEMPLATE_PATH`, runtime recreates still work, but editing/applying the Unraid template later can reintroduce an outdated `SERVER_NAMES`.
+Without `UNRAID_TEMPLATE_PATH`, pia-wg-refresh still fixes the running container, but logs a warning and recovery notifications remind you to update the Unraid UI value before the next Apply.
 
 #### WireGuard volume mounts (important)
 

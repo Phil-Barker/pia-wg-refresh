@@ -383,17 +383,24 @@ do_docker_restart() {
 }
 
 # Persist SERVER_NAMES into an optional Unraid DockerMan template so a later
-# Unraid UI "Apply" does not restore a stale hostname.
+# Unraid UI "Apply" / image update does not restore a stale hostname.
+# Sets TEMPLATE_SYNCED=yes|no|skipped for recovery hooks / notifications.
 sync_unraid_template_server_names() {
   new_server="$1"
+  TEMPLATE_SYNCED=skipped
   if [ -z "${UNRAID_TEMPLATE_PATH:-}" ]; then
+    log warn "UNRAID_TEMPLATE_PATH is not set — runtime SERVER_NAMES=$new_server will be overwritten the next time you Apply/update $GLUETUN_CONTAINER in the Unraid UI. Mount the DockerMan template and set UNRAID_TEMPLATE_PATH to keep it in sync."
+    export TEMPLATE_SYNCED
     return 0
   fi
   if update_unraid_template_server_names "$UNRAID_TEMPLATE_PATH" "$new_server"; then
     log info "Updated SERVER_NAMES=$new_server in Unraid template $UNRAID_TEMPLATE_PATH"
+    TEMPLATE_SYNCED=yes
   else
-    log warn "Failed to update Unraid template at $UNRAID_TEMPLATE_PATH"
+    log warn "Failed to update Unraid template at $UNRAID_TEMPLATE_PATH — manually set SERVER_NAMES=$new_server in the Unraid UI for $GLUETUN_CONTAINER before the next Apply/update"
+    TEMPLATE_SYNCED=no
   fi
+  export TEMPLATE_SYNCED
 }
 
 # Recreate Gluetun (and network-namespace dependents) from docker inspect,
@@ -810,13 +817,14 @@ run_recovery_hook() {
 
   log info "Running recovery hook (server=$server_name, port=${forwarded_port:-none})"
   log debug "Executing: $ON_RECOVERY_SCRIPT"
-  log debug "Environment: PIA_SERVER_NAME=$server_name, PIA_FORWARDED_PORT=${forwarded_port:-none}"
+  log debug "Environment: PIA_SERVER_NAME=$server_name, PIA_FORWARDED_PORT=${forwarded_port:-none}, TEMPLATE_SYNCED=${TEMPLATE_SYNCED:-}"
 
   # Run script asynchronously with environment variables
   # Using eval to support script arguments
   (
     export PIA_SERVER_NAME="$server_name"
     export PIA_FORWARDED_PORT="${forwarded_port:-}"
+    export TEMPLATE_SYNCED="${TEMPLATE_SYNCED:-}"
     log debug "Hook output will be in $LOG_DIR/hooks.log"
     eval "$ON_RECOVERY_SCRIPT" >> "$LOG_DIR/hooks.log" 2>&1
     hook_exit=$?
@@ -888,12 +896,19 @@ if [ "$PIA_PORT_FORWARDING" = "true" ]; then
     log info "Compose integration enabled (host_dir=$DOCKER_COMPOSE_HOST_DIR, env=$DOCKER_COMPOSE_ENV_FILE)"
   elif [ "${CONTAINER_RECREATE:-false}" = "true" ]; then
     log info "Container recreate enabled (inspect mode) for SERVER_NAMES sync"
+    if [ -z "${UNRAID_TEMPLATE_PATH:-}" ]; then
+      log warn "UNRAID_TEMPLATE_PATH is unset — Unraid Apply/update of $GLUETUN_CONTAINER will reintroduce a stale SERVER_NAMES from the DockerMan template. Mount templates-user and set UNRAID_TEMPLATE_PATH to persist syncs."
+    fi
   else
     log warn "Port forwarding enabled without DOCKER_COMPOSE_HOST_DIR or CONTAINER_RECREATE — SERVER_NAMES must be updated manually when the PIA server changes"
   fi
 fi
 if [ -n "${UNRAID_TEMPLATE_PATH:-}" ]; then
-  log info "Unraid template sync enabled ($UNRAID_TEMPLATE_PATH)"
+  if [ -f "$UNRAID_TEMPLATE_PATH" ]; then
+    log info "Unraid template sync enabled ($UNRAID_TEMPLATE_PATH)"
+  else
+    log warn "UNRAID_TEMPLATE_PATH=$UNRAID_TEMPLATE_PATH does not exist inside the container — mount the host DockerMan XML read-write"
+  fi
 fi
 if [ -n "${ON_FAILURE_SCRIPT:-}" ] || [ -n "${ON_RECOVERY_SCRIPT:-}" ] || [ -n "${ON_PORT_CHANGE_SCRIPT:-}" ]; then
   log info "Hooks enabled (failure=${ON_FAILURE_SCRIPT:-none}, recovery=${ON_RECOVERY_SCRIPT:-none}, port_change=${ON_PORT_CHANGE_SCRIPT:-none})"
