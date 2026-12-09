@@ -41,7 +41,9 @@ update_unraid_template_server_names() {
       ;;
   esac
 
-  tmp="${template_path}.tmp.$$"
+  # The template is usually a single-file bind mount, which cannot be replaced
+  # by rename (EBUSY). Build in /tmp and write back in place to keep the inode.
+  tmp=$(mktemp "${TMPDIR:-/tmp}/unraid-template.XXXXXX") || return 1
   updated=0
 
   # Process line-by-line with POSIX tools (BusyBox-safe).
@@ -78,6 +80,11 @@ update_unraid_template_server_names() {
     return 1
   fi
 
-  mv "$tmp" "$template_path"
+  if ! cat "$tmp" > "$template_path"; then
+    rm -f "$tmp"
+    echo "Failed to write Unraid template: $template_path" >&2
+    return 1
+  fi
+  rm -f "$tmp"
   return 0
 }

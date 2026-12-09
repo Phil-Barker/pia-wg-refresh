@@ -46,6 +46,7 @@ cat > "$template" <<'EOF'
 </Container>
 EOF
 
+inode_before=$(ls -i "$template" | awk '{print $1}')
 if update_unraid_template_server_names "$template" "Server-12642-7a"; then
   server_line=$(grep 'Target="SERVER_NAMES"' "$template")
   case "$server_line" in
@@ -58,6 +59,20 @@ if update_unraid_template_server_names "$template" "Server-12642-7a"; then
   esac
 else
   fail "update_unraid_template_server_names updates Default and value" "helper returned error"
+fi
+
+# Single-file bind mounts cannot be renamed over, so the write must be in place
+inode_after=$(ls -i "$template" | awk '{print $1}')
+if [ "$inode_before" = "$inode_after" ]; then
+  pass "update_unraid_template_server_names writes in place (bind-mount safe)"
+else
+  fail "update_unraid_template_server_names writes in place (bind-mount safe)" "inode $inode_before -> $inode_after"
+fi
+
+if [ "$(ls "$tmpdir")" = "my-GluetunVPN.xml" ]; then
+  pass "update_unraid_template_server_names leaves no temp files beside template"
+else
+  fail "update_unraid_template_server_names leaves no temp files beside template" "dir=$(ls "$tmpdir")"
 fi
 
 # Ensure unrelated variable unchanged
